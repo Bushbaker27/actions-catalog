@@ -35,7 +35,8 @@ jobs:
       exclude: infrastructure-live/management   # optional
       spa-dir: frontend                         # optional: build on PR, publish on main
       spa-stack: infrastructure-live/prod/us-east-2
-      spa-config: '{apiUrl: .api.url}'          # jq over `terragrunt stack output --format json`
+      spa-config: '{apiUrl: .api.url}'          # optional jq over `terragrunt stack output --format json`;
+                                                # omit to ship the config.json your build already has
 ```
 
 ## Security
