@@ -1,0 +1,169 @@
+name: Terragrunt
+
+# Reusable plan/apply for repos laid out as infrastructure-live/<env>/environment.hcl +
+# infrastructure-live/<env>/<region>/terragrunt.stack.hcl, deploying through the roles made by the
+# infrastructure-catalog github-oidc unit:
+#   pull_request -> github-plan  (read-only)  -> terragrunt stack run plan
+#   push to main -> github-apply (main only)  -> terragrunt stack run apply [+ optional SPA deploy]
+# The caller must grant `id-token: write` and `contents: read`.
+
+on:
+  workflow_call:
+    inputs:
+      live-dir:
+        description: Directory holding the environment dirs.
+        type: string
+        default: infrastructure-live
+      exclude:
+        description: Space-separated stack dirs (or prefixes) CI must not touch, e.g. infrastructure-live/management
+        type: string
+        default: ""
+      aws-region:
+        description: Region for the STS call; stacks set their own provider region.
+        type: string
+        default: us-east-2
+      spa-dir:
+        description: Frontend dir to build and publish after apply (npm ci && npm run build -> dist/). Empty = no frontend.
+        type: string
+        default: ""
+      spa-stack:
+        description: Stack dir whose outputs hold the site (bucket_name, distribution_id, url) and config values.
+        type: string
+        default: ""
+      spa-site-unit:
+        description: Name of the static-site unit in that stack.
+        type: string
+        default: site
+      spa-config:
+        description: jq filter over `terragrunt stack output --format json` that builds dist/config.json.
+        type: string
+        default: "{}"
+
+permissions: {}
+
+env:
+  TERRAFORM_VERSION: 1.13.4
+  TERRAGRUNT_VERSION: v1.1.4
+  TERRAGRUNT_SHA256: a2640da8455fa5f3671167e6373832b0907b9dc972dd01c2093cc7808934e158 # terragrunt_linux_amd64 from the release SHA256SUMS
+  TG_NON_INTERACTIVE: "true"
+
+jobs:
+  stacks:
+    name: Find stacks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      dirs: ${{ steps.find.outputs.dirs }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: find
+        env:
+          LIVE_DIR: ${{ inputs.live-dir }}
+          EXCLUDE: ${{ inputs.exclude }}
+        run: |
+          set -euo pipefail
+          dirs=()
+          while IFS= read -r file; do
+            dir="$(dirname "$file")"
+            skip=false
+            for ex in $EXCLUDE; do [[ "$dir" == "$ex" || "$dir" == "$ex"/* ]] && skip=true; done
+            $skip || dirs+=("$dir")
+          done < <(find "$LIVE_DIR" -name terragrunt.stack.hcl -not -path '*/.terragrunt-stack/*' | sort)
+          json="$(printf '%s\n' ${dirs[@]+"${dirs[@]}"} | jq -Rcn '[inputs | select(length > 0)]')"
+          echo "Stacks: $json"
+          echo "dirs=$json" >> "$GITHUB_OUTPUT"
+
+  terragrunt:
+    name: ${{ github.event_name == 'push' && 'Apply' || 'Plan' }} ${{ matrix.dir }}
+    needs: stacks
+    if: needs.stacks.outputs.dirs != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false # never cancel an apply in another account
+      matrix:
+        dir: ${{ fromJSON(needs.stacks.outputs.dirs) }}
+    concurrency:
+      group: terragrunt-${{ github.repository }}-${{ matrix.dir }}
+      cancel-in-progress: false
+    env:
+      DIR: ${{ matrix.dir }}
+      MODE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'apply' || 'plan' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: Install Terragrunt (checksum verified)
+        run: |
+          set -euo pipefail
+          curl -fsSLo /tmp/terragrunt "https://github.com/gruntwork-io/terragrunt/releases/download/${TERRAGRUNT_VERSION}/terragrunt_linux_amd64"
+          echo "${TERRAGRUNT_SHA256}  /tmp/terragrunt" | sha256sum -c -
+          sudo install -m 0755 /tmp/terragrunt /usr/local/bin/terragrunt
+          terragrunt --version
+
+      - name: Pick account and role
+        id: role
+        run: |
+          set -euo pipefail
+          env_file="$(dirname "$DIR")/environment.hcl"
+          [[ -f "$env_file" ]] || { echo "::error::$env_file not found"; exit 1; }
+          # Anchored so commented-out lines don't match.
+          account="$(grep -m1 -oE '^[[:space:]]*aws_account_id[[:space:]]*=[[:space:]]*"[0-9]{12}"' "$env_file" | grep -oE '[0-9]{12}' || true)"
+          [[ "$account" =~ ^[0-9]{12}$ ]] || { echo "::error::no 12-digit aws_account_id in $env_file"; exit 1; }
+          role="github-plan"; [[ "$MODE" == apply ]] && role="github-apply"
+          echo "role_arn=arn:aws:iam::${account}:role/${role}" >> "$GITHUB_OUTPUT"
+          echo "$MODE in $account as $role"
+
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ steps.role.outputs.role_arn }}
+          role-session-name: gha-${{ github.run_id }}-${{ github.run_attempt }}
+          aws-region: ${{ inputs.aws-region }}
+
+      - name: Terragrunt ${{ env.MODE }}
+        working-directory: ${{ matrix.dir }}
+        run: |
+          set -euo pipefail
+          terragrunt stack run "$MODE" --provider-cache --log-level=warn --summary-per-unit 2>&1 | tee /tmp/tg.log
+          { echo "### $MODE: \`$DIR\`"; echo '```'; tail -n 60 /tmp/tg.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: inputs.spa-dir != '' && matrix.dir == inputs.spa-stack
+        with:
+          node-version: 22
+
+      # PRs only build (catches broken frontends); main also publishes.
+      - name: Build and publish frontend
+        if: inputs.spa-dir != '' && matrix.dir == inputs.spa-stack
+        env:
+          SPA_DIR: ${{ inputs.spa-dir }}
+          SITE_UNIT: ${{ inputs.spa-site-unit }}
+          CONFIG_FILTER: ${{ inputs.spa-config }}
+        run: |
+          set -euo pipefail
+          (cd "$SPA_DIR" && npm ci && npm run build)
+          [[ "$MODE" == apply ]] || exit 0
+          outputs="$(cd "$DIR" && terragrunt stack output --format json --log-level=error)"
+          bucket="$(jq -er --arg u "$SITE_UNIT" '.[$u].bucket_name' <<<"$outputs")"
+          distribution="$(jq -er --arg u "$SITE_UNIT" '.[$u].distribution_id' <<<"$outputs")"
+          jq "$CONFIG_FILTER" <<<"$outputs" > "$SPA_DIR/dist/config.json"
+          jq -e 'all(.[]; . != null)' "$SPA_DIR/dist/config.json" >/dev/null || { echo "::error::config.json has nulls; check spa-config"; exit 1; }
+          cd "$SPA_DIR/dist"
+          # Hashed assets cache forever; index.html and config.json must always be revalidated.
+          aws s3 sync . "s3://$bucket" --delete --exclude index.html --exclude config.json --cache-control "public,max-age=31536000,immutable"
+          aws s3 cp index.html "s3://$bucket/index.html" --cache-control "no-cache"
+          aws s3 cp config.json "s3://$bucket/config.json" --cache-control "no-cache"
+          aws cloudfront create-invalidation --distribution-id "$distribution" --paths "/index.html" "/config.json" >/dev/null
+          echo "### Deployed $(jq -r --arg u "$SITE_UNIT" '.[$u].url' <<<"$outputs")" >> "$GITHUB_STEP_SUMMARY"
