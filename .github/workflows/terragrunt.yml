@@ -108,9 +108,12 @@ jobs:
       - name: Install Terragrunt (checksum verified)
         run: |
           set -euo pipefail
-          curl -fsSLo /tmp/terragrunt "https://github.com/gruntwork-io/terragrunt/releases/download/${TERRAGRUNT_VERSION}/terragrunt_linux_amd64"
-          echo "${TERRAGRUNT_SHA256}  /tmp/terragrunt" | sha256sum -c -
-          sudo install -m 0755 /tmp/terragrunt /usr/local/bin/terragrunt
+          # Not /tmp/terragrunt: Terragrunt uses that path as its cache directory.
+          bin="${RUNNER_TEMP}/terragrunt_linux_amd64"
+          curl -fsSLo "$bin" "https://github.com/gruntwork-io/terragrunt/releases/download/${TERRAGRUNT_VERSION}/terragrunt_linux_amd64"
+          echo "${TERRAGRUNT_SHA256}  $bin" | sha256sum -c -
+          sudo install -m 0755 "$bin" /usr/local/bin/terragrunt
+          rm -f "$bin"
           terragrunt --version
 
       - name: Pick account and role
