@@ -35,9 +35,9 @@ on:
         type: string
         default: site
       spa-config:
-        description: jq filter over `terragrunt stack output --format json` that builds dist/config.json.
+        description: jq filter over `terragrunt stack output --format json` that writes dist/config.json. Empty = keep the config.json the build produced (e.g. from public/).
         type: string
-        default: "{}"
+        default: ""
 
 permissions: {}
 
@@ -158,12 +158,16 @@ jobs:
           outputs="$(cd "$DIR" && terragrunt stack output --format json --log-level=error)"
           bucket="$(jq -er --arg u "$SITE_UNIT" '.[$u].bucket_name' <<<"$outputs")"
           distribution="$(jq -er --arg u "$SITE_UNIT" '.[$u].distribution_id' <<<"$outputs")"
-          jq "$CONFIG_FILTER" <<<"$outputs" > "$SPA_DIR/dist/config.json"
-          jq -e 'all(.[]; . != null)' "$SPA_DIR/dist/config.json" >/dev/null || { echo "::error::config.json has nulls; check spa-config"; exit 1; }
+          if [[ -n "$CONFIG_FILTER" ]]; then
+            jq "$CONFIG_FILTER" <<<"$outputs" > "$SPA_DIR/dist/config.json"
+          fi
+          if [[ -f "$SPA_DIR/dist/config.json" ]]; then
+            jq -e 'all(.[]; . != null)' "$SPA_DIR/dist/config.json" >/dev/null || { echo "::error::config.json has nulls"; exit 1; }
+          fi
           cd "$SPA_DIR/dist"
           # Hashed assets cache forever; index.html and config.json must always be revalidated.
           aws s3 sync . "s3://$bucket" --delete --exclude index.html --exclude config.json --cache-control "public,max-age=31536000,immutable"
           aws s3 cp index.html "s3://$bucket/index.html" --cache-control "no-cache"
-          aws s3 cp config.json "s3://$bucket/config.json" --cache-control "no-cache"
+          [[ ! -f config.json ]] || aws s3 cp config.json "s3://$bucket/config.json" --cache-control "no-cache"
           aws cloudfront create-invalidation --distribution-id "$distribution" --paths "/index.html" "/config.json" >/dev/null
           echo "### Deployed $(jq -r --arg u "$SITE_UNIT" '.[$u].url' <<<"$outputs")" >> "$GITHUB_STEP_SUMMARY"
