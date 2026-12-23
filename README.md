@@ -37,6 +37,7 @@ jobs:
       spa-stack: infrastructure-live/prod/us-east-2
       spa-config: '{apiUrl: .api.url}'          # optional jq over `terragrunt stack output --format json`;
                                                 # omit to ship the config.json your build already has
+      runs-on: my-runner                        # optional: a self-hosted runner label, private repos only
 ```
 
 ## Security
