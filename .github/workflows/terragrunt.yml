@@ -38,6 +38,10 @@ on:
         description: jq filter over `terragrunt stack output --format json` that writes dist/config.json. Empty = keep the config.json the build produced (e.g. from public/).
         type: string
         default: ""
+      runs-on:
+        description: Runner label for every job. Self-hosted labels are for private callers only.
+        type: string
+        default: ubuntu-latest
 
 permissions: {}
 
@@ -50,7 +54,7 @@ env:
 jobs:
   stacks:
     name: Find stacks
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runs-on }}
     permissions:
       contents: read
     outputs:
@@ -80,7 +84,7 @@ jobs:
     name: ${{ github.event_name == 'push' && 'Apply' || 'Plan' }} ${{ matrix.dir }}
     needs: stacks
     if: needs.stacks.outputs.dirs != '[]'
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 60
     permissions:
       contents: read
